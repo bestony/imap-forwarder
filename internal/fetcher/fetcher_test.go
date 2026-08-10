@@ -34,25 +34,70 @@ func TestHTMLToMarkdownBasic(t *testing.T) {
 }
 
 func TestHTMLToMarkdownStripsStyleCSS(t *testing.T) {
-	html := `
+	input := `
 		<html><head>
 		<style type="text/css">
 		#outlook a { padding:0; }
 		body { margin:0;padding:0; }
 		</style>
+		<link rel="stylesheet" href="https://example.com/a.css"/>
 		</head><body>
-		<p>Hello from the real message body.</p>
+		<p style="color:red;font-size:14px">Hello from the real message body.</p>
 		</body></html>
 	`
-	md, err := htmlToMarkdown(html)
+	md, err := htmlToMarkdown(input)
 	if err != nil {
 		t.Fatalf("htmlToMarkdown: %v", err)
 	}
 	if !strings.Contains(md, "Hello from the real message body") {
 		t.Errorf("missing body text:\n%s", md)
 	}
-	if strings.Contains(md, "#outlook") || strings.Contains(md, "padding:0") {
-		t.Errorf("CSS leaked into markdown:\n%s", md)
+	for _, leak := range []string{"#outlook", "padding:0", "color:red", "font-size", "stylesheet", "example.com/a.css"} {
+		if strings.Contains(md, leak) {
+			t.Errorf("CSS/style leaked %q into markdown:\n%s", leak, md)
+		}
+	}
+}
+
+func TestHTMLToMarkdownUnwrapsUnknownTags(t *testing.T) {
+	input := `
+		<mj-section>
+			<custom-widget data-id="1">Hello <em>world</em></custom-widget>
+			<x-unknown> and friends</x-unknown>
+		</mj-section>
+	`
+	md, err := htmlToMarkdown(input)
+	if err != nil {
+		t.Fatalf("htmlToMarkdown: %v", err)
+	}
+	if !strings.Contains(md, "Hello") || !strings.Contains(md, "world") || !strings.Contains(md, "friends") {
+		t.Errorf("missing unwrapped text:\n%s", md)
+	}
+	// Unknown tags themselves must not remain; known markdown tags (em→italic) may remain as markdown.
+	for _, tag := range []string{"<mj-section", "<custom-widget", "<x-unknown", "</mj-section", "</custom-widget", "</x-unknown"} {
+		if strings.Contains(md, tag) {
+			t.Errorf("unknown tag leaked %q:\n%s", tag, md)
+		}
+	}
+	// em should become markdown emphasis, not raw HTML.
+	if strings.Contains(md, "<em>") {
+		t.Errorf("raw <em> should not remain:\n%s", md)
+	}
+}
+
+func TestStripHTMLDropsStyleContent(t *testing.T) {
+	got := stripHTML(`
+		<style>#outlook a { padding:0; }</style>
+		<script>alert(1)</script>
+		<p>visible <b>text</b></p>
+	`)
+	if !strings.Contains(got, "visible") || !strings.Contains(got, "text") {
+		t.Errorf("missing visible text: %q", got)
+	}
+	for _, leak := range []string{"#outlook", "padding:0", "alert", "<", ">"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("unexpected %q in stripHTML output: %q", leak, got)
+		}
 	}
 }
 

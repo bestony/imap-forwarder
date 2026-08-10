@@ -1,19 +1,24 @@
 package fetcher
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"log/slog"
 	"mime"
 	"net/mail"
 	"strings"
+	"sync"
 	"unicode"
 
-	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/base"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/commonmark"
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/emersion/go-message/charset"
 	gomail "github.com/emersion/go-message/mail"
+	"golang.org/x/net/html"
 
 	"github.com/bestony/imap-forwarder/internal/config"
 	"github.com/bestony/imap-forwarder/internal/writer"
@@ -203,9 +208,119 @@ func chooseBody(plain, html string, uid uint32, account string) string {
 	return "(no text body)"
 }
 
+// dropSubtreeTags are removed entirely (including their text content).
+// This keeps CSS/JS and non-content chrome out of mail.txt.
+var dropSubtreeTags = map[string]struct{}{
+	"style":    {},
+	"script":   {},
+	"link":     {},
+	"meta":     {},
+	"head":     {},
+	"noscript": {},
+	"template": {},
+	"iframe":   {},
+	"object":   {},
+	"embed":    {},
+	"svg":      {},
+	"canvas":   {},
+	"xml":      {},
+}
+
+var (
+	mdConvOnce sync.Once
+	mdConv     *converter.Converter
+)
+
+func emailMarkdownConverter() *converter.Converter {
+	mdConvOnce.Do(func() {
+		conv := converter.NewConverter(
+			converter.WithPlugins(
+				base.NewBasePlugin(),
+				commonmark.NewCommonmarkPlugin(),
+			),
+		)
+		// Explicitly drop CSS/JS/metadata nodes (base plugin does most of this;
+		// PriorityEarly makes the intent clear and overrides accidental re-enable).
+		for tag := range dropSubtreeTags {
+			conv.Register.TagType(tag, converter.TagTypeRemove, converter.PriorityEarly)
+		}
+		// Strip inline CSS attributes before render so nothing CSS-related remains.
+		conv.Register.PreRenderer(stripInlineStyleAttrs, converter.PriorityEarly)
+		mdConv = conv
+	})
+	return mdConv
+}
+
+// stripInlineStyleAttrs removes style="" attributes from every element.
+func stripInlineStyleAttrs(_ converter.Context, doc *html.Node) {
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && len(n.Attr) > 0 {
+			kept := n.Attr[:0]
+			for _, a := range n.Attr {
+				if strings.EqualFold(a.Key, "style") {
+					continue
+				}
+				kept = append(kept, a)
+			}
+			n.Attr = kept
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+}
+
+// sanitizeEmailHTML drops CSS/JS subtrees and style attributes so conversion
+// never sees them. Unknown/custom tags are left in place; the converter unwraps
+// them (keeps text, drops the tag).
+func sanitizeEmailHTML(input string) (string, error) {
+	doc, err := html.Parse(strings.NewReader(input))
+	if err != nil {
+		return "", fmt.Errorf("parse html: %w", err)
+	}
+	removeDroppedSubtrees(doc)
+	stripInlineStyleAttrs(nil, doc)
+
+	var buf bytes.Buffer
+	if err := html.Render(&buf, doc); err != nil {
+		return "", fmt.Errorf("render html: %w", err)
+	}
+	return buf.String(), nil
+}
+
+func removeDroppedSubtrees(root *html.Node) {
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		for c := n.FirstChild; c != nil; {
+			next := c.NextSibling
+			if c.Type == html.ElementNode {
+				name := strings.ToLower(c.Data)
+				if _, drop := dropSubtreeTags[name]; drop {
+					n.RemoveChild(c)
+					c = next
+					continue
+				}
+			}
+			walk(c)
+			c = next
+		}
+	}
+	walk(root)
+}
+
 // htmlToMarkdown converts an HTML email body to Markdown.
-func htmlToMarkdown(html string) (string, error) {
-	md, err := htmltomarkdown.ConvertString(html)
+// CSS (style tags/content and inline style attrs) is discarded. Tags without a
+// dedicated Markdown mapping are unwrapped: tag removed, inner text kept.
+func htmlToMarkdown(input string) (string, error) {
+	cleaned, err := sanitizeEmailHTML(input)
+	if err != nil {
+		slog.Debug("html sanitize failed; converting raw input", "err", err)
+		cleaned = input
+	}
+
+	md, err := emailMarkdownConverter().ConvertString(cleaned)
 	if err != nil {
 		return "", err
 	}
@@ -295,8 +410,37 @@ func formatAddresses(addrs []*mail.Address) string {
 	return strings.Join(parts, ", ")
 }
 
-// stripHTML is a lightweight tag stripper for fallback HTML bodies.
+// stripHTML extracts visible text for fallback HTML bodies.
+// CSS/JS subtrees are skipped (not turned into text); other tags are unwrapped.
 func stripHTML(s string) string {
+	doc, err := html.Parse(strings.NewReader(s))
+	if err != nil {
+		return stripHTMLNaive(s)
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			name := strings.ToLower(n.Data)
+			if _, drop := dropSubtreeTags[name]; drop {
+				return
+			}
+		}
+		if n.Type == html.TextNode {
+			b.WriteString(n.Data)
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return normalizeExtractedText(b.String())
+}
+
+// stripHTMLNaive is used only when the HTML parser fails.
+func stripHTMLNaive(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	inTag := false
@@ -310,8 +454,11 @@ func stripHTML(s string) string {
 			b.WriteRune(r)
 		}
 	}
-	// Collapse runs of whitespace for readability.
-	fields := strings.FieldsFunc(b.String(), func(r rune) bool {
+	return normalizeExtractedText(b.String())
+}
+
+func normalizeExtractedText(s string) string {
+	fields := strings.FieldsFunc(s, func(r rune) bool {
 		return r == '\n' || r == '\r'
 	})
 	var out strings.Builder
@@ -320,7 +467,6 @@ func stripHTML(s string) string {
 		if line == "" {
 			continue
 		}
-		// Normalize internal spaces.
 		line = strings.Map(func(r rune) rune {
 			if unicode.IsSpace(r) {
 				return ' '
