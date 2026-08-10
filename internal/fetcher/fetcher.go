@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode"
 
+	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/emersion/go-message/charset"
@@ -156,15 +157,59 @@ func parseMessage(accountName string, buf *imapclient.FetchMessageBuffer, bodySe
 	if err != nil {
 		return msg, err
 	}
-	switch {
-	case strings.TrimSpace(plain) != "":
-		msg.Body = plain
-	case strings.TrimSpace(html) != "":
-		msg.Body = stripHTML(html)
-	default:
-		msg.Body = "(no text body)"
-	}
+	msg.Body = chooseBody(plain, html, msg.UID, accountName)
 	return msg, nil
+}
+
+// chooseBody prefers HTML converted to Markdown when available, then plain text.
+// On HTML conversion failure it falls back to plain, then a tag-stripped HTML body.
+func chooseBody(plain, html string, uid uint32, account string) string {
+	plain = strings.TrimSpace(plain)
+	html = strings.TrimSpace(html)
+
+	if html != "" {
+		md, err := htmlToMarkdown(html)
+		if err != nil {
+			slog.Warn("html to markdown conversion failed; using fallback",
+				"account", account,
+				"uid", uid,
+				"html_bytes", len(html),
+				"err", err,
+			)
+		} else if md != "" {
+			slog.Debug("converted html body to markdown",
+				"account", account,
+				"uid", uid,
+				"html_bytes", len(html),
+				"markdown_bytes", len(md),
+			)
+			return md
+		} else {
+			slog.Warn("html to markdown produced empty output; using fallback",
+				"account", account,
+				"uid", uid,
+				"html_bytes", len(html),
+			)
+		}
+	}
+
+	if plain != "" {
+		return plain
+	}
+	if html != "" {
+		// Last resort: naive tag strip so the record is not empty.
+		return stripHTML(html)
+	}
+	return "(no text body)"
+}
+
+// htmlToMarkdown converts an HTML email body to Markdown.
+func htmlToMarkdown(html string) (string, error) {
+	md, err := htmltomarkdown.ConvertString(html)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(md), nil
 }
 
 func envelopeOnly(accountName string, buf *imapclient.FetchMessageBuffer) writer.Message {
